@@ -1,75 +1,83 @@
-name: Build and Deploy Docker Image
+name: Build and Deploy (Main)
 
 on:
-  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - main
 
 jobs:
-  pre-build:
-    runs-on: ubuntu-22.04
-
+  # PR Build & Test only
+  pr-build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout Code from Repository ⤵️
-        uses: actions/checkout@v3
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Set up Node.js 🟩
-        uses: actions/setup-node@v3
+      - name: Use Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 20.9.0
+          node-version: 20
 
-      - name: Install dependencies 📦
+      - name: Install dependencies
         run: npm install
 
-      - name: Run tests 🧪
-        run: npm test
+      - name: Build app
+        run: npm run build
 
-  build:
-    runs-on: ubuntu-22.04
+      - name: Run tests
+        run: npm run test
 
-    needs: pre-build
-
-    steps:
-      - name: Checkout Code from Repository ⤵️
-        uses: actions/checkout@v3
-
-      - name: Set up Docker Buildx 🏗️
-        uses: docker/setup-buildx-action@v2
-        with:
-          install: true
-
-      - name: Create .env file 📄
-        run: |
-          echo "${{ vars.ENV }}" > .env
-
-      - name: Log in to GitHub Container Registry 🔑
-        run: echo "${{ vars.GHCR_PAT }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      - name: Build and push Docker image 🐋
-        uses: docker/build-push-action@v3
+      - name: Docker Build (no push)
+        uses: docker/build-push-action@v5
         with:
           context: .
-          file: ./Dockerfile
-          push: true
-          tags: ghcr.io/proatik/nextjs-docker-cicd:latest
+          push: false
+          tags: adhban/next-js-ci-cd-pipeline:pr-${{ github.event.pull_request.number }}
 
-  deploy:
-    runs-on: ubuntu-22.04
-
-    needs: build
-
+  # Push to Docker Hub and Deploy (Main branch only)
+  build-push-deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production  # 👈 ties job to the Production environment
     steps:
-      - name: Deploy Docker Container to VPS 🚀
-        uses: appleboy/ssh-action@v1.1.0
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
         with:
-          port: ${{ vars.PORT }}
-          host: ${{ vars.HOST }}
-          key: ${{ vars.PRIVATE_KEY }}
-          username: ${{ vars.USERNAME }}
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: adhban/next-js-ci-cd-pipeline:latest
+
+      - name: Deploy to Server
+        uses: appleboy/ssh-action@v0.1.6
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: 22
           script: |
-            echo "${{ vars.GHCR_PAT }}" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
-            docker stop nextjs-app || true
-            docker rm nextjs-app || true
-            docker pull ghcr.io/proatik/nextjs-docker-cicd:latest
-            docker run -d --name nextjs-app -p 8080:3000 ghcr.io/proatik/nextjs-docker-cicd:latest
+            echo "Deploying production container..."
+            docker pull adhban/next-js-ci-cd-pipeline:latest
+            docker stop next-js-prod || true
+            docker rm next-js-prod || true
+            docker run -d \
+              --restart unless-stopped \
+              --name next-js-prod \
+              -p 3000:3000 \
+              -e NODE_ENV=production \
+              adhban/next-js-ci-cd-pipeline:latest
